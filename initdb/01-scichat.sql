@@ -17,9 +17,29 @@ CREATE TABLE IF NOT EXISTS scichat_papers (
 
 CREATE TABLE IF NOT EXISTS rag_documents (
     id BIGSERIAL PRIMARY KEY,
-    source_id TEXT,   -- filename, URL, etc.
+    paper_id BIGINT REFERENCES scichat_papers(id),
     chunk_id INTEGER,
     content TEXT NOT NULL,
     metadata JSONB,
-    embedding vector(768)  -- match your embedding dimension
+    embedding_768 vector(768),
+    embedding_384 vector(384)
 );
+
+CREATE INDEX IF NOT EXISTS idx_rag_documents_emb768_cosine
+    ON rag_documents
+        USING ivfflat (embedding_768 vector_cosine_ops)
+    WITH (lists = 100);
+
+CREATE INDEX IF NOT EXISTS idx_rag_documents_emb364_cosine
+    ON rag_documents
+        USING ivfflat (embedding_384 vector_cosine_ops)
+    WITH (lists = 100);
+
+CREATE INDEX IF NOT EXISTS paper_id
+    ON rag_documents (paper_id);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_rag_documents_source_chunk
+    ON rag_documents (paper_id, chunk_id);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_rag_documents_paper_chunk
+    ON rag_documents (paper_id, chunk_id);

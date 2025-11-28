@@ -1,20 +1,13 @@
 #!/usr/bin/env python3
 """
 Download PubMed records via NCBI E-utilities and upsert them into scichat_papers.
-
-Env vars (defaults in parentheses):
-  DB_HOST (localhost)
-  DB_PORT (5432)
-  DB_NAME (scichat)
-  DB_USER (postgres)
-  DB_PASSWORD
-  NCBI_API_KEY (optional but recommended for higher rate limits)
 """
+
 from __future__ import annotations
 
 import argparse
 import datetime as dt
-import logging
+import json
 import os
 import sys
 from typing import Dict, Iterable, List, Optional
@@ -34,33 +27,6 @@ DB_USER= "postgres"
 DB_PASSWORD= "my-postgres-password"
 
 
-def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Fetch PubMed entries into scichat_papers.")
-    parser.add_argument(
-        "query",
-        help="E-utilities search query (e.g. 'NBK25497[BOOK] OR scichat').",
-    )
-    parser.add_argument(
-        "-n",
-        "--max-results",
-        type=int,
-        default=50,
-        help="Maximum number of PubMed IDs to fetch.",
-    )
-    parser.add_argument(
-        "--batch-size",
-        type=int,
-        default=100,
-        help="How many IDs to fetch per efetch call (<=200).",
-    )
-    parser.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Fetch and parse but do not write to the database.",
-    )
-    return parser.parse_args()
-
-
 def db_connect() -> psycopg.Connection:
     conn = psycopg.connect(
         host=DB_HOST,
@@ -73,19 +39,115 @@ def db_connect() -> psycopg.Connection:
     return conn
 
 
-def esearch_ids(term: str, max_results: int, api_key: Optional[str]) -> List[str]:
+def _esearch_json(params: Dict) -> Dict:
+    resp = requests.get(ESEARCH_URL, params=params, timeout=30)
+    resp.raise_for_status()
+    try:
+        return resp.json()
+    except requests.exceptions.JSONDecodeError as e:
+        # Helpful debug if NCBI sends a broken JSON error again
+        snippet = resp.text[:500]
+        raise RuntimeError(
+            f"ESearch returned non-JSON or malformed JSON. "
+            f"Content-Type={resp.headers.get('Content-Type')}, "
+            f"body preview={snippet!r}"
+        ) from e
+
+
+def _esearch_count(term: str, mindate: dt.date, maxdate: dt.date) -> int:
     params = {
         "db": "pubmed",
         "term": term,
         "retmode": "json",
-        "retmax": max_results,
+        "retmax": 0,
+        "datetype": "pdat",
+        "mindate": mindate.strftime("%Y/%m/%d"),
+        "maxdate": maxdate.strftime("%Y/%m/%d"),
+        # strongly recommended by NCBI:
+        # "tool": "scichat_pubmed_fetcher",
+        # "email": "you@example.com",
     }
-    if api_key:
-        params["api_key"] = api_key
-    resp = requests.get(ESEARCH_URL, params=params, timeout=15)
-    resp.raise_for_status()
-    data = resp.json()
-    return data.get("esearchresult", {}).get("idlist", [])
+    data = _esearch_json(params)["esearchresult"]
+    return int(data.get("count", 0))
+
+
+def _fetch_range_ids(
+        term: str,
+        mindate: dt.date,
+        maxdate: dt.date,
+        max_results: int,
+) -> List[str]:
+    """
+    Recursively fetch PubMed IDs for term between mindate and maxdate
+    while respecting the 9,999 ESearch cap.
+    """
+    if max_results <= 0:
+        return []
+
+    count = _esearch_count(term, mindate, maxdate)
+    if count == 0:
+        return []
+
+    # If count fits under 9,999, we can page normally.
+    if count <= 9999:
+        ids: List[str] = []
+        retmax = 1000  # page size inside 9,999 limit
+        retstart = 0
+
+        while retstart < count and len(ids) < max_results:
+            params = {
+                "db": "pubmed",
+                "term": term,
+                "retmode": "json",
+                "retstart": retstart,
+                "retmax": min(retmax, max_results - len(ids)),
+                "datetype": "pdat",
+                "mindate": mindate.strftime("%Y/%m/%d"),
+                "maxdate": maxdate.strftime("%Y/%m/%d"),
+            }
+            data = _esearch_json(params)["esearchresult"]
+            batch = data.get("idlist", [])
+            if not batch:
+                break
+            ids.extend(batch)
+            retstart += len(batch)
+
+        return ids[:max_results]
+
+    # Otherwise, split the date range and recurse.
+    # (binary split on the midpoint date)
+    mid = mindate + (maxdate - mindate) / 2
+    mid = dt.date(mid.year, mid.month, mid.day)
+
+    if mid <= mindate:
+        # Degenerate range (e.g. one day with >9999 hits) – very unlikely
+        # for most biomedical queries, but we guard anyway.
+        # Here we'd need a different partitioning (e.g. by journal),
+        # but for now just cap at 9,999.
+        return _fetch_range_ids(term, mindate, maxdate, min(max_results, 9999))
+
+    left_ids = _fetch_range_ids(term, mindate, mid, max_results)
+    remaining = max_results - len(left_ids)
+    if remaining <= 0:
+        return left_ids
+
+    right_start = mid + dt.timedelta(days=1)
+    right_ids = _fetch_range_ids(term, right_start, maxdate, remaining)
+
+    return left_ids + right_ids
+
+
+def esearch_ids(term: str, max_results: int) -> List[str]:
+    """
+    Get up to max_results PubMed IDs for a query, possibly > 9,999,
+    by splitting the query over publication date ranges.
+    """
+    # You can tune the global date range if you want to restrict it.
+    mindate = dt.date(1900, 1, 1)
+    maxdate = dt.date.today()
+
+    return _fetch_range_ids(term, mindate, maxdate, max_results)
+
 
 
 def chunked(seq: List[str], size: int) -> Iterable[List[str]]:
@@ -96,9 +158,10 @@ def chunked(seq: List[str], size: int) -> Iterable[List[str]]:
 def parse_article(pubmed_article: ET.Element) -> Dict[str, object]:
     pmid = pubmed_article.findtext(".//MedlineCitation/PMID")
     title = pubmed_article.findtext(".//Article/ArticleTitle")
+    #print(title)
 
     abstract_parts = [t.text or "" for t in pubmed_article.findall(".//Abstract/AbstractText")]
-    abstract = "\n".join([p.strip() for p in abstract_parts if p.strip()]) or None
+    abstract = " ".join([p.strip() for p in abstract_parts if p.strip()]) or None
 
     authors: List[str] = []
     for author in pubmed_article.findall(".//AuthorList/Author"):
@@ -173,14 +236,12 @@ def _month_to_int(month: str) -> int:
     return lookup.get(month[:3].title(), 1)
 
 
-def efetch_details(ids: List[str], api_key: Optional[str]) -> List[Dict[str, object]]:
+def efetch_details(ids: List[str]) -> List[Dict[str, object]]:
     params = {
         "db": "pubmed",
         "id": ",".join(ids),
         "retmode": "xml",
     }
-    if api_key:
-        params["api_key"] = api_key
     resp = requests.get(EFETCH_URL, params=params, timeout=30)
     resp.raise_for_status()
     root = ET.fromstring(resp.text)
@@ -211,35 +272,26 @@ def upsert_documents(conn: psycopg.Connection, docs: Iterable[Dict[str, object]]
     conn.commit()
 
 
-def main() -> int:
-    args = parse_args()
-    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
-    api_key = os.getenv("NCBI_API_KEY")
-
-    logging.info("Searching PubMed for: %s", args.query)
-    ids = esearch_ids(args.query, args.max_results, api_key)
-    logging.info("Found %d PubMed IDs", len(ids))
+def run(query, max_results):
+    print(f"Searching PubMed for: {query}")
+    ids = esearch_ids(query, max_results)
+    print(f"Found {len(ids)} PubMed IDs")
     if not ids:
-        return 0
+        return
 
     all_docs: List[Dict[str, object]] = []
-    for batch in chunked(ids, min(args.batch_size, 200)):
-        logging.info("Fetching details for %d IDs", len(batch))
-        docs = efetch_details(batch, api_key)
+    for batch in chunked(ids, 300):
+        print(f"Fetching details for {len(batch)} IDs")
+        docs = efetch_details(batch)
         all_docs.extend(docs)
 
-    logging.info("Parsed %d documents", len(all_docs))
-
-    if args.dry_run:
-        for doc in all_docs:
-            logging.info("Would upsert PMID %s: %s", doc["pubmed_id"], doc["title"])
-        return 0
+    print(f"Parsed {len(all_docs)} documents")
 
     with db_connect() as conn:
         upsert_documents(conn, all_docs)
-    logging.info("Upserted %d documents into scichat_papers", len(all_docs))
+    print(f"Upserted {len(all_docs)} documents into scichat_papers")
     return 0
 
+#run("antibody drug conjugate", 30000)
+run("antibody drug conjugates", 30000)
 
-if __name__ == "__main__":
-    sys.exit(main())
